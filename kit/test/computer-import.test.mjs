@@ -227,3 +227,55 @@ test('CLAUDE.md and its backup are owner only (0600), or stricter when the file 
   assert.equal(fs.statSync(md).mode & 0o777, 0o400)
   assert.match(fs.readFileSync(md, 'utf8'), /# Two/)
 })
+
+// A Windows PC (no kit there): the server turns Claude's settings into the kit's connectors (lib/wincomputer.mjs),
+// and the kit here imports Claude Code's memory files as it would on a Mac.
+test('a Windows PC: Claude Code servers become connectors with their keys, its memory files come in', async () => {
+  const { connectorsFromClaude, plainCommand } = await import('../lib/wincomputer.mjs')
+  const b64 = t => Buffer.from(t).toString('base64')
+  const servers = {
+    gh: { command: 'cmd', args: ['/c', 'npx', '-y', 'gh-mcp@1.0.0'], env: { GITHUB_TOKEN: 'SECRET-GH', DEBUG: 'false' } },
+    gh2: { command: 'npx.cmd', args: ['-y', 'gh-mcp@1.0.0'], env: { GITHUB_TOKEN: 'SECRET-GH-2' } },
+    docs: { type: 'sse', url: 'https://docs.example.com/sse' },
+    api: { type: 'http', url: 'https://api.example.com/mcp', headers: { 'X-Api-Key': 'SECRET-API' } },
+    local: { command: 'node', args: ['C:\\Users\\ann\\server.js'] },
+    helper: { type: 'http', url: 'https://h.example.com', headersHelper: 'get-token.cmd' },
+    'bad name!': { command: 'npx' },
+  }
+  const names = connectorsFromClaude(servers)
+  assert.deepEqual(Object.keys(names.connectors).sort(), ['api', 'docs', 'gh', 'gh2'])
+  assert.deepEqual(names.stay, ['helper', 'local'])
+  assert.deepEqual(names.signIn, ['docs'])
+  assert.deepEqual(names.keys, ['API_X_API_KEY', 'GH2_GITHUB_TOKEN', 'GITHUB_TOKEN'])
+  assert.deepEqual(names.secrets, {}, 'the scan reads no value')
+  const full = connectorsFromClaude(servers, { values: true })
+  assert.deepEqual(full.secrets, { GITHUB_TOKEN: 'SECRET-GH', GH2_GITHUB_TOKEN: 'SECRET-GH-2', API_X_API_KEY: 'SECRET-API' })
+  assert.deepEqual(full.connectors.gh.env, { GITHUB_TOKEN: '${GITHUB_TOKEN}', DEBUG: 'false' })
+  assert.deepEqual(full.connectors.api.headers, { 'X-Api-Key': '${API_X_API_KEY}' })
+  assert.deepEqual(plainCommand('C:\\x\\npx.cmd', []), { cmd: 'C:\\x\\npx.cmd', args: [] })
+
+  const s = user('from-windows')
+  const memory = {
+    claudeFiles: [
+      { dir: 'projects/C--Users-ann-app', name: 'tea.md', mtimeMs: Date.now() - 1000, content: b64('---\nname: tea\ndescription: Ann likes tea\ntype: user\n---\nTea.\n') },
+      { dir: 'projects/C--Users-ann-app', name: 'MEMORY.md', mtimeMs: Date.now() - 1000, content: b64('- [Tea](tea.md) — Ann likes tea\n') },
+      { dir: 'projects/C--Users-ann-web', name: 'tea.md', mtimeMs: Date.now() - 500, content: b64('---\nname: tea\ndescription: tea in web\ntype: project\n---\nWeb tea.\n') },
+      { dir: 'projects/../../etc', name: 'x.md', mtimeMs: 1, content: b64('no') },
+      { dir: 'memory', name: 'key.md', mtimeMs: 1, content: b64('---\nname: key\ndescription: a key\ntype: reference\n---\nghp_abcdefghijklmnopqrstuvwxyz0123456789\n') },
+    ],
+  }
+  const r = s.kit(['_import-from-computer', '--json'], JSON.stringify({ from: 'ANN-PC', connectors: { connectors: full.connectors, secrets: full.secrets, signIn: full.signIn, missing: [] }, memory }))
+  assert.equal(r.status, 0, r.stderr)
+  assert.doesNotMatch(r.stdout + r.stderr, /SECRET-/)
+  const { parts } = JSON.parse(r.stdout)
+  assert.equal(parts.connectors.state, 'done', parts.connectors.detail)
+  assert.match(parts.connectors.detail, /added api, docs, gh, gh2/)
+  const store = JSON.parse(fs.readFileSync(path.join(s.home, '.config', 'taskdesk', 'secrets.json'), 'utf8')).taskdesk
+  assert.equal(store.GITHUB_TOKEN, 'SECRET-GH')
+  assert.equal(store.API_X_API_KEY, 'SECRET-API')
+  assert.doesNotMatch(fs.readFileSync(path.join(s.home, '.config', 'taskdesk', 'connectors.json'), 'utf8'), /SECRET-/)
+  assert.equal(parts.memory.state, 'done', parts.memory.detail)
+  assert.equal(parts.memory.detail, '2 new notes', 'two projects keep their own tea; no note with a key, none from outside')
+  const mem = fs.readdirSync(path.join(s.home, '.taskdesk', 'memory')).filter(f => f.endsWith('.md')).sort()
+  assert.deepEqual(mem, ['MEMORY.md', 'tea--c-users-ann-web.md', 'tea.md'])
+})
